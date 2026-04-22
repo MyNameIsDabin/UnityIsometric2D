@@ -1,61 +1,108 @@
-﻿using System.Collections.Generic;
-using System.Linq;
+using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace Isometric2D
 {
     public class IsometricDefaultSorter : IsometricTopologySorter
     {
+        private readonly List<IsometricObject> _active = new();
+        private SortEntry[] _sortBuffer = Array.Empty<SortEntry>();
+
+        private struct SortEntry : IComparable<SortEntry>
+        {
+            public float key;
+            public IsometricObject obj;
+
+            public int CompareTo(SortEntry other) => key.CompareTo(other.key);
+        }
+
         protected override void TopologySort(List<IsometricObject> isometricObjects, ref HashSet<IsometricObject> rootObjects)
         {
             rootObjects.Clear();
-            
+            _active.Clear();
+
             for (var i = isometricObjects.Count - 1; i >= 0; i--)
             {
-                var isoObj = isometricObjects[i];
-                
-                if (isoObj == null)
+                var obj = isometricObjects[i];
+                if (obj == null)
                 {
-                    isometricObjects.Remove(isoObj);
+                    isometricObjects.RemoveAt(i);
                     continue;
                 }
-                
-                if (!isoObj.gameObject.activeSelf)
+
+                obj.Fronts.Clear();
+                obj.Backs.Clear();
+
+                if (!obj.gameObject.activeSelf || !obj.HasGeometry)
                     continue;
 
-                for (var j = isometricObjects.Count - 1; j >= 0; j--)
+                _active.Add(obj);
+            }
+
+            var count = _active.Count;
+            if (count == 0)
+                return;
+
+            if (_sortBuffer.Length < count)
+                _sortBuffer = new SortEntry[count];
+
+            for (var i = 0; i < count; i++)
+            {
+                _sortBuffer[i].obj = _active[i];
+                _sortBuffer[i].key = _active[i].CornerBounds.minY;
+            }
+
+            Array.Sort(_sortBuffer, 0, count);
+
+            for (var i = 0; i < count; i++)
+            {
+                var a = _sortBuffer[i].obj;
+                var aIsoBounds = a.CornerBounds;
+
+                for (var j = i + 1; j < count; j++)
                 {
-                    var otherIsoObj = isometricObjects[j];
+                    var b = _sortBuffer[j].obj;
+                    var bIsoBounds = b.CornerBounds;
 
-                    if (otherIsoObj == null)
-                        isometricObjects.Remove(otherIsoObj);
+                    if (bIsoBounds.minY > aIsoBounds.maxY)
+                        break;
 
-                    if (!otherIsoObj.gameObject.activeSelf
-                        || isoObj == otherIsoObj
-                        || !isoObj.IsOverlap(otherIsoObj)
-                        || !isoObj.IsInFrontOf(otherIsoObj))
-                    {
-                        otherIsoObj.RemoveFront(isoObj);
-                        isoObj.RemoveBack(otherIsoObj);
+                    if (bIsoBounds.maxX < aIsoBounds.minX || bIsoBounds.minX > aIsoBounds.maxX)
                         continue;
+
+                    if (!IsometricMathForJobs.IsPolygonsOverlap(in a.CornersStruct, in b.CornersStruct))
+                        continue;
+
+                    if (IsometricMathForJobs.IsInFrontOf(in a.FloorCornersStruct, in b.FloorCornersStruct))
+                    {
+                        b.SetFront(a);
+                        a.SetBack(b);
                     }
 
-                    otherIsoObj.SetFront(isoObj);
-                    isoObj.SetBack(otherIsoObj);
+                    if (IsometricMathForJobs.IsInFrontOf(in b.FloorCornersStruct, in a.FloorCornersStruct))
+                    {
+                        a.SetFront(b);
+                        b.SetBack(a);
+                    }
                 }
+            }
 
-                // Editor 환경에서 플레이 중이 아닐 때 수동으로 오브젝트를 제거한 경우를 대응하기 위해 수동으로 null 참조를 정리. 런타임엔 발생하는 상황이 아님
-                if (!Application.isPlaying)
+            if (!Application.isPlaying)
+            {
+                for (var i = 0; i < count; i++)
                 {
-                    foreach (var front in isoObj.Fronts.Where(front => front == null).ToList())
-                        isoObj.RemoveFront(front);
-            
-                    foreach (var back in isoObj.Backs.Where(back => back == null).ToList())
-                        isoObj.RemoveBack(back);                    
+                    var obj = _active[i];
+                    obj.Fronts.RemoveWhere(f => f == null);
+                    obj.Backs.RemoveWhere(b => b == null);
                 }
+            }
 
-                if (isoObj.Backs.Count == 0)
-                    rootObjects.Add(isoObj);
+            for (var i = 0; i < count; i++)
+            {
+                var obj = _active[i];
+                if (obj.Backs.Count == 0)
+                    rootObjects.Add(obj);
             }
         }
     }

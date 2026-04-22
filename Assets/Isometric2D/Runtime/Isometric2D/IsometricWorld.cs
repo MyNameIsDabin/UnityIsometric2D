@@ -1,17 +1,16 @@
 using System.Collections.Generic;
-using System.Linq;
 using UnityEngine;
 
 namespace Isometric2D
 {
     public partial class IsometricWorld : MonoBehaviour
     {
-        [Header("Isometric Settings")] 
+        [Header("Isometric Settings")]
         [SerializeField] private float tileWidth = 1f;
         [SerializeField] private float tileHeight = 0.57735f;
         [SerializeField] private IsometricSorterType sorterType = IsometricSorterType.JobSystem;
         [SerializeField] private bool culling = true;
-        
+
         private Vector2[] _cachedIsometricIdentityCorners;
         private Vector2 _cachedDirectionToRightTop;
         private Vector2 _cachedDirectionToLeftTop;
@@ -19,28 +18,34 @@ namespace Isometric2D
         private Vector2 _cachedDirectionToRightBottom;
         private float _cachedTileWidth;
         private float _cachedTileHeight;
-        
+
         private IIsometricSorter _isometricSorter;
         private IsometricSorterType _cachedIsometricSorterType;
-        
+
         private readonly List<IsometricObject> _isometricObjects = new();
-        
+        private readonly List<IsometricObject> _culledObjectsCache = new();
+        private bool _isDirty = true;
+        private int _lastSortedCount = -1;
+
         public IIsometricSorter IsometricSorter
         {
             get
             {
                 var willBeUpdated = _isometricSorter == null || _cachedIsometricSorterType != sorterType;
-                
+
                 if (willBeUpdated)
                 {
+                    if (_isometricSorter is System.IDisposable disposable)
+                        disposable.Dispose();
+
                     _cachedIsometricSorterType = sorterType;
                     _isometricSorter = IsometricSorterAttribute.CreateSorter(sorterType);
                 }
-                
+
                 return _isometricSorter;
             }
         }
-        
+
         private static IsometricWorld _instance;
 
         public static IsometricWorld Instance
@@ -49,7 +54,7 @@ namespace Isometric2D
             {
                 if (_instance != null)
                     return _instance;
-                
+
                 _instance = FindFirstObjectByType<IsometricWorld>();
 
                 if (_instance != null)
@@ -59,7 +64,7 @@ namespace Isometric2D
                 return inst;
             }
         }
-        
+
         public static bool HasInstance => _instance != null;
 
         private void Awake()
@@ -69,38 +74,66 @@ namespace Isometric2D
                 DestroyImmediate(gameObject);
                 return;
             }
-            
+
             _instance = this;
         }
 
         private void OnDestroy()
         {
-            _instance = null;
+            if (_isometricSorter is System.IDisposable disposable)
+                disposable.Dispose();
+            _isometricSorter = null;
+
+            if (_instance == this)
+                _instance = null;
         }
 
-        private void Update()
+        private void LateUpdate()
         {
             if (Application.isPlaying == false)
                 return;
-            
-            SortIsometricObjects();
+
+            // Build the (cull-aware) list once; detect membership changes via count.
+            var list = GetIsometricObjects(culling);
+
+            if (list.Count != _lastSortedCount)
+                _isDirty = true;
+
+            if (!_isDirty)
+                return;
+
+#if UNITY_EDITOR
+            sortedObjectCount = list.Count;
+#endif
+            IsometricSorter.SortIsometricObjects(list);
+            _lastSortedCount = list.Count;
+            _isDirty = false;
+        }
+
+        public void MarkDirty()
+        {
+            _isDirty = true;
         }
 
         public void AddIsometricObject(IsometricObject isometricObject)
         {
             if (!_isometricObjects.Contains(isometricObject))
+            {
                 _isometricObjects.Add(isometricObject);
+                _isDirty = true;
+            }
         }
 
         public void RemoveIsometricObject(IsometricObject isometricObject)
         {
             foreach (var back in isometricObject.Backs)
                 back.RemoveFront(isometricObject);
-            
+
             foreach (var front in isometricObject.Fronts)
                 front.RemoveBack(isometricObject);
 
             _isometricObjects.Remove(isometricObject);
+            _isDirty = true;
         }
 
         public Vector2[] IsometricIdentityCorners
@@ -118,7 +151,7 @@ namespace Isometric2D
                     _cachedDirectionToLeftTop = default;
                     _cachedDirectionToLeftBottom = default;
                     _cachedDirectionToRightBottom = default;
-                    
+
                     _cachedIsometricIdentityCorners = new[]
                     {
                         new Vector2(0, tileHeight / 2f), // Top
@@ -171,51 +204,93 @@ namespace Isometric2D
                 return _cachedDirectionToRightBottom;
             }
         }
-        
+
         public Vector2[] GetIsometricCubeWorldCorners(Vector2 worldPosition, Vector2 extends, float height, Vector2? lossyScale = null)
         {
-            var extendToRightTop = IsoIdentityDirectionToRightTop * (extends[0] - 1.0f);
-            var extendToLeftTop = IsoIdentityDirectionToLeftTop * (extends[1] - 1.0f);
+            var result = new Vector2[6];
+            if (lossyScale.HasValue)
+                WriteIsometricCubeWorldCorners(worldPosition, extends, height, lossyScale.Value, result);
+            else
+                WriteIsometricCubeWorldCornersNoScale(worldPosition, extends, height, result);
+            return result;
+        }
+
+        public void WriteIsometricCubeWorldCorners(Vector2 worldPosition, Vector2 extends, float height, Vector3 lossyScale, Vector2[] dst)
+        {
+            var dirRT = IsoIdentityDirectionToRightTop;
+            var dirLT = IsoIdentityDirectionToLeftTop;
             var identity = IsometricIdentityCorners;
 
-            // Floor
-            var floorTop = identity[0] + extendToRightTop + extendToLeftTop;
-            var floorRight = identity[1] + extendToRightTop;
-            var floorBottom = identity[2];
-            var floorLeft = identity[3] + extendToLeftTop;
-            
-            height = lossyScale.HasValue ? Mathf.Abs(lossyScale.Value.y) * height : height;
-            
-            // Cube
-            var virtualHeight = Vector2.up * height;
-            
-            if (lossyScale.HasValue)
-            {
-                floorTop *= lossyScale.Value;
-                floorRight *= lossyScale.Value;
-                floorLeft *= lossyScale.Value;
-                floorBottom *= lossyScale.Value;
+            var extendToRightTopX = dirRT.x * (extends.x - 1.0f);
+            var extendToRightTopY = dirRT.y * (extends.x - 1.0f);
+            var extendToLeftTopX = dirLT.x * (extends.y - 1.0f);
+            var extendToLeftTopY = dirLT.y * (extends.y - 1.0f);
 
-                if (floorRight.x < floorLeft.x)
-                    (floorLeft, floorRight) = (floorRight, floorLeft);
+            var floorTopX = identity[0].x + extendToRightTopX + extendToLeftTopX;
+            var floorTopY = identity[0].y + extendToRightTopY + extendToLeftTopY;
+            var floorRightX = identity[1].x + extendToRightTopX;
+            var floorRightY = identity[1].y + extendToRightTopY;
+            var floorBottomX = identity[2].x;
+            var floorBottomY = identity[2].y;
+            var floorLeftX = identity[3].x + extendToLeftTopX;
+            var floorLeftY = identity[3].y + extendToLeftTopY;
+
+            var scaleX = lossyScale.x;
+            var scaleY = lossyScale.y;
+            var heightY = height * Mathf.Abs(scaleY);
+
+            floorTopX *= scaleX; floorTopY *= scaleY;
+            floorRightX *= scaleX; floorRightY *= scaleY;
+            floorBottomX *= scaleX; floorBottomY *= scaleY;
+            floorLeftX *= scaleX; floorLeftY *= scaleY;
+
+            if (floorRightX < floorLeftX)
+            {
+                var tmpX = floorRightX; var tmpY = floorRightY;
+                floorRightX = floorLeftX; floorRightY = floorLeftY;
+                floorLeftX = tmpX; floorLeftY = tmpY;
             }
-            
-            var top = worldPosition + floorTop + virtualHeight;
-            var rightTop =  worldPosition + floorRight + virtualHeight;
-            var rightBottom = worldPosition + floorRight;
-            var bottom = worldPosition + floorBottom;
-            var leftBottom =  worldPosition + floorLeft;
-            var leftTop =  worldPosition + floorLeft + virtualHeight;
 
-            return new[]
-            {
-                top,
-                rightTop,
-                rightBottom,
-                bottom,
-                leftBottom,
-                leftTop,
-            };
+            var px = worldPosition.x;
+            var py = worldPosition.y;
+
+            dst[0].x = px + floorTopX;        dst[0].y = py + floorTopY + heightY;       // top
+            dst[1].x = px + floorRightX;      dst[1].y = py + floorRightY + heightY;     // rightTop
+            dst[2].x = px + floorRightX;      dst[2].y = py + floorRightY;               // rightBottom
+            dst[3].x = px + floorBottomX;     dst[3].y = py + floorBottomY;              // bottom
+            dst[4].x = px + floorLeftX;       dst[4].y = py + floorLeftY;                // leftBottom
+            dst[5].x = px + floorLeftX;       dst[5].y = py + floorLeftY + heightY;      // leftTop
+        }
+
+        private void WriteIsometricCubeWorldCornersNoScale(Vector2 worldPosition, Vector2 extends, float height, Vector2[] dst)
+        {
+            var dirRT = IsoIdentityDirectionToRightTop;
+            var dirLT = IsoIdentityDirectionToLeftTop;
+            var identity = IsometricIdentityCorners;
+
+            var extendToRightTopX = dirRT.x * (extends.x - 1.0f);
+            var extendToRightTopY = dirRT.y * (extends.x - 1.0f);
+            var extendToLeftTopX = dirLT.x * (extends.y - 1.0f);
+            var extendToLeftTopY = dirLT.y * (extends.y - 1.0f);
+
+            var floorTopX = identity[0].x + extendToRightTopX + extendToLeftTopX;
+            var floorTopY = identity[0].y + extendToRightTopY + extendToLeftTopY;
+            var floorRightX = identity[1].x + extendToRightTopX;
+            var floorRightY = identity[1].y + extendToRightTopY;
+            var floorBottomX = identity[2].x;
+            var floorBottomY = identity[2].y;
+            var floorLeftX = identity[3].x + extendToLeftTopX;
+            var floorLeftY = identity[3].y + extendToLeftTopY;
+
+            var px = worldPosition.x;
+            var py = worldPosition.y;
+
+            dst[0].x = px + floorTopX;        dst[0].y = py + floorTopY + height;
+            dst[1].x = px + floorRightX;      dst[1].y = py + floorRightY + height;
+            dst[2].x = px + floorRightX;      dst[2].y = py + floorRightY;
+            dst[3].x = px + floorBottomX;     dst[3].y = py + floorBottomY;
+            dst[4].x = px + floorLeftX;       dst[4].y = py + floorLeftY;
+            dst[5].x = px + floorLeftX;       dst[5].y = py + floorLeftY + height;
         }
 
         public List<IsometricObject> GetIsometricObjects(bool isCull = false)
@@ -225,14 +300,19 @@ namespace Isometric2D
 #else
             var isoObjList = _isometricObjects;
 #endif
-            if (!isCull) 
+            if (!isCull)
                 return isoObjList;
-            
-            var culledObjects = isoObjList
-                .Where(x => x.ShouldIgnoreSort == false)
-                .ToList();
 
-            return culledObjects;
+            _culledObjectsCache.Clear();
+            for (var i = 0; i < isoObjList.Count; i++)
+            {
+                var obj = isoObjList[i];
+                if (obj == null || obj.ShouldIgnoreSort)
+                    continue;
+                _culledObjectsCache.Add(obj);
+            }
+
+            return _culledObjectsCache;
         }
 
         public void SortIsometricObjects()

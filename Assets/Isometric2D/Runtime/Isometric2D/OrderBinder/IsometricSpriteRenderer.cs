@@ -1,4 +1,4 @@
-﻿using UnityEngine;
+using UnityEngine;
 
 namespace Isometric2D
 {
@@ -7,6 +7,7 @@ namespace Isometric2D
     public class IsometricSpriteRenderer : IsometricOrderBinder
     {
         private SpriteRenderer _spriteRenderer;
+        private int _lastOrder = int.MinValue;
 
         public SpriteRenderer SpriteRenderer
         {
@@ -21,9 +22,12 @@ namespace Isometric2D
 
         protected override void OnChangeOrder(int order)
         {
+            if (order == _lastOrder)
+                return;
+            _lastOrder = order;
             SpriteRenderer.sortingOrder = order;
         }
-        
+
         protected override bool OnShouldIgnoreSort()
         {
             return !gameObject.activeSelf || !SpriteRenderer.isVisible;

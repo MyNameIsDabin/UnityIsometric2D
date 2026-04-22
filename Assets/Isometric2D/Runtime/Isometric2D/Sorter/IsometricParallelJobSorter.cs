@@ -1,98 +1,166 @@
-﻿using System.Collections.Generic;
-using System.Linq;
+using System;
+using System.Collections.Generic;
 using Isometric2D.Jobs.Structs;
 using Unity.Collections;
-using UnityEngine.Jobs;
+using Unity.Jobs;
+using Unity.Mathematics;
 
 namespace Isometric2D
 {
     public class IsometricParallelJobSorter : IsometricTopologySorter
     {
+        private NativeArray<Vector2Corners4> _floorCorners;
+        private NativeArray<Vector2Corners6> _isoCorners;
+        private NativeArray<IsoAABB> _floorBounds;
+        private NativeArray<IsoAABB> _isoBounds;
+        private NativeArray<int> _sortedToOriginal;
+        private NativeList<int2> _edges;
+        private int _capacity;
+
+        private SortEntry[] _sortBuffer = Array.Empty<SortEntry>();
+        private readonly List<IsometricObject> _scratch = new();
+
+        private struct SortEntry : IComparable<SortEntry>
+        {
+            public float key;
+            public int index;
+
+            public int CompareTo(SortEntry other) => key.CompareTo(other.key);
+        }
+
         protected override void TopologySort(List<IsometricObject> isometricObjects, ref HashSet<IsometricObject> rootObjects)
         {
-            var safetyIsoObjects = new List<IsometricObject>(isometricObjects.Count);
-            
-            foreach (var isoObject in isometricObjects)
+            _scratch.Clear();
+
+            for (var i = 0; i < isometricObjects.Count; i++)
             {
-                if (isoObject == null)
+                var obj = isometricObjects[i];
+                if (obj == null)
                     continue;
 
-                isoObject.Fronts.Clear();
-                isoObject.Backs.Clear();
-                
-                if (!isoObject.gameObject.activeSelf)
+                obj.Fronts.Clear();
+                obj.Backs.Clear();
+
+                if (!obj.gameObject.activeSelf || !obj.HasGeometry)
                     continue;
-                
-                safetyIsoObjects.Add(isoObject);
+
+                _scratch.Add(obj);
             }
-            
-            var isoObjFloorCorners = new NativeArray<Vector2Corners4>(safetyIsoObjects.Count, Allocator.TempJob);
-            var isoObjIsoCorners = new NativeArray<Vector2Corners6>(safetyIsoObjects.Count, Allocator.TempJob);
-            var isoObjTransformAccessArray = new TransformAccessArray(safetyIsoObjects.Count);
-            
-            var frontResults = new NativeParallelMultiHashMap<int, int>(safetyIsoObjects.Count * 10, Allocator.TempJob);
-            var backResults = new NativeParallelMultiHashMap<int, int>(safetyIsoObjects.Count * 10, Allocator.TempJob);
-            
-            for (var i = 0; i < safetyIsoObjects.Count; i++)
+
+            var count = _scratch.Count;
+            if (count == 0)
+                return;
+
+            EnsureCapacity(count);
+
+            for (var i = 0; i < count; i++)
             {
-                isoObjFloorCorners[i] = new Vector2Corners4
-                {
-                    v0 = safetyIsoObjects[i].FloorTopCorner,
-                    v1 = safetyIsoObjects[i].FloorRightCorner,
-                    v2 = safetyIsoObjects[i].FloorBottomCorner,
-                    v3 = safetyIsoObjects[i].FloorLeftCorner,
-                };
-                
-                isoObjIsoCorners[i] = new Vector2Corners6
-                {
-                    v0 = safetyIsoObjects[i].Corners[0],
-                    v1 = safetyIsoObjects[i].Corners[1],
-                    v2 = safetyIsoObjects[i].Corners[2],
-                    v3 = safetyIsoObjects[i].Corners[3],
-                    v4 = safetyIsoObjects[i].Corners[4],
-                    v5 = safetyIsoObjects[i].Corners[5],
-                };
-                
-                isoObjTransformAccessArray.Add(safetyIsoObjects[i].transform);
+                var obj = _scratch[i];
+                _floorCorners[i] = obj.FloorCornersStruct;
+                _isoCorners[i] = obj.CornersStruct;
+                _floorBounds[i] = obj.FloorBounds;
+                _isoBounds[i] = obj.CornerBounds;
             }
-            
-            var isometricParallelJob = new IsometricParallelJob
+
+            // Sort indices ascending by isoBounds.minY for sweep-and-prune
+            if (_sortBuffer.Length < count)
+                _sortBuffer = new SortEntry[count];
+
+            for (var i = 0; i < count; i++)
             {
-                floorCorners = isoObjFloorCorners,
-                isoCorners = isoObjIsoCorners,
-                fronts = frontResults.AsParallelWriter(),
-                backs = backResults.AsParallelWriter()
+                _sortBuffer[i].key = _isoBounds[i].minY;
+                _sortBuffer[i].index = i;
+            }
+
+            Array.Sort(_sortBuffer, 0, count);
+
+            for (var i = 0; i < count; i++)
+                _sortedToOriginal[i] = _sortBuffer[i].index;
+
+            _edges.Clear();
+
+            // Pre-size edges capacity. Worst case bounded by N*(N-1) but typically much less.
+            var maxEdges = (long)count * (count - 1);
+            if (maxEdges > 1 << 20)
+                maxEdges = 1 << 20;
+            var desired = Math.Max((int)maxEdges, count * 8);
+            if (_edges.Capacity < desired)
+                _edges.Capacity = desired;
+
+            var sortedSlice = _sortedToOriginal.GetSubArray(0, count);
+            var floorCornersSlice = _floorCorners.GetSubArray(0, count);
+            var isoCornersSlice = _isoCorners.GetSubArray(0, count);
+            var floorBoundsSlice = _floorBounds.GetSubArray(0, count);
+            var isoBoundsSlice = _isoBounds.GetSubArray(0, count);
+
+            var job = new IsometricParallelJob
+            {
+                floorCorners = floorCornersSlice,
+                isoCorners = isoCornersSlice,
+                floorBounds = floorBoundsSlice,
+                isoBounds = isoBoundsSlice,
+                sortedToOriginal = sortedSlice,
+                edges = _edges.AsParallelWriter()
             };
-            
-            var jobHandle = isometricParallelJob.Schedule(isoObjTransformAccessArray);
-            jobHandle.Complete();
-            
-            foreach (var keyValue in frontResults)
-            {
-                var key = keyValue.Key;
-                var values = frontResults.GetValuesForKey(key);
-                
-                foreach (var value in values)
-                    safetyIsoObjects[key].SetFront(safetyIsoObjects[value]);
-            }
-            
-            foreach (var keyValue in backResults)
-            {
-                var key = keyValue.Key;
-                var values = backResults.GetValuesForKey(key);
 
-                foreach (var value in values)
-                    safetyIsoObjects[key].SetBack(safetyIsoObjects[value]);
+            // batch size tuned to balance scheduling overhead vs parallelism
+            var batchSize = math.max(1, count / (System.Environment.ProcessorCount * 4));
+            job.Schedule(count, batchSize).Complete();
+
+            var edgesLength = _edges.Length;
+            var edgesArray = _edges.AsArray();
+
+            for (var i = 0; i < edgesLength; i++)
+            {
+                var edge = edgesArray[i];
+                var front = _scratch[edge.x];
+                var back = _scratch[edge.y];
+                back.SetFront(front);
+                front.SetBack(back);
             }
 
-            frontResults.Dispose();
-            backResults.Dispose();
-            isoObjTransformAccessArray.Dispose();
-            isoObjIsoCorners.Dispose();
-            isoObjFloorCorners.Dispose();
-            
-            foreach (var isometricObject in safetyIsoObjects.Where(x => x.Backs.Count == 0))
-                rootObjects.Add(isometricObject);
+            for (var i = 0; i < count; i++)
+            {
+                var obj = _scratch[i];
+                if (obj.Backs.Count == 0)
+                    rootObjects.Add(obj);
+            }
+        }
+
+        private void EnsureCapacity(int count)
+        {
+            if (_capacity >= count && _floorCorners.IsCreated)
+                return;
+
+            DisposeNative();
+
+            var cap = math.max(count, 64);
+            cap = math.ceilpow2(cap);
+
+            _floorCorners = new NativeArray<Vector2Corners4>(cap, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _isoCorners = new NativeArray<Vector2Corners6>(cap, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _floorBounds = new NativeArray<IsoAABB>(cap, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _isoBounds = new NativeArray<IsoAABB>(cap, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _sortedToOriginal = new NativeArray<int>(cap, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            _edges = new NativeList<int2>(cap * 8, Allocator.Persistent);
+            _capacity = cap;
+        }
+
+        private void DisposeNative()
+        {
+            if (_floorCorners.IsCreated) _floorCorners.Dispose();
+            if (_isoCorners.IsCreated) _isoCorners.Dispose();
+            if (_floorBounds.IsCreated) _floorBounds.Dispose();
+            if (_isoBounds.IsCreated) _isoBounds.Dispose();
+            if (_sortedToOriginal.IsCreated) _sortedToOriginal.Dispose();
+            if (_edges.IsCreated) _edges.Dispose();
+            _capacity = 0;
+        }
+
+        public override void Dispose()
+        {
+            DisposeNative();
+            base.Dispose();
         }
     }
 }
